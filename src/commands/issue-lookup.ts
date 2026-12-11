@@ -4,23 +4,25 @@ import {isValidRepoFormat} from '../repository'
 import {getIssueBinding, removeIssueBinding, setIssueBinding} from '../repository'
 
 const ISSUE_NUMBER_RE = /^#(\d+)$/
-const GITHUB_ISSUE_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d+)(?=$|[/?#\s<)\]}>.,，。:：;；!！?？])/i
+const GITHUB_ISSUE_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull)\/(\d+)(\/files)?(?=$|[/?#\s<)\]}>.,，。:：;；!！?？])/i
 const ISSUE_TITLE_SELECTOR = 'main h1, .js-issue-title, .gh-header-title, [data-testid="issue-title"]'
 const CONTENT_READY_TIMEOUT = 5000
 const RESOURCE_READY_TIMEOUT = 2000
+const MAX_DIFF_LINES = 180
 const logger = new Logger('github-issue-lookup')
 
-function buildIssueUrl(repo: string, number: number, proxyUrl: string): string {
+type IssueView = 'discussion' | 'files'
+
+function buildIssueUrl(repo: string, number: number, proxyUrl: string, view: IssueView = 'discussion'): string {
   const base = proxyUrl ? proxyUrl.replace(/\/$/, '') : 'https://github.com'
-  if (proxyUrl) {
-    return `${base}/${repo}/issues/${number}`
-  }
-  return `https://github.com/${repo}/issues/${number}`
+  const path = view === 'files' ? `pull/${number}/files` : `issues/${number}`
+  return `${base}/${repo}/${path}`
 }
 
 interface IssueReference {
   repo: string
   number: number
+  view: IssueView
 }
 
 function parseGitHubIssueUrl(content: string): IssueReference | null {
@@ -28,27 +30,61 @@ function parseGitHubIssueUrl(content: string): IssueReference | null {
   if (!m) return null
   return {
     repo: m[1],
-    number: parseInt(m[2], 10),
+    number: parseInt(m[3], 10),
+    view: m[2].toLowerCase() === 'pull' && m[4] ? 'files' : 'discussion',
   }
+}
+
+function renderDiff(repo: string, number: number, diff: string, viewportWidth: number): string {
+  const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const columns = Math.max(20, Math.floor((viewportWidth - 88) / 9))
+  const lines = diff.split('\n', MAX_DIFF_LINES + 2)
+  if (lines.at(-1) === '') lines.pop()
+
+  let clippedLine = false
+  const rows = lines.slice(0, MAX_DIFF_LINES).map(line => {
+    const prefix = line[0]
+    const style = line.startsWith('diff --git ') || prefix === '@' ? 'header'
+      : prefix === '+' ? 'addition' : prefix === '-' ? 'deletion' : ''
+    const display = line.replace(/\t/g, '    ')
+    if (display.length > columns) clippedLine = true
+    return `<div class="${style}">${escape(display.slice(0, columns))}${display.length > columns ? '…' : ''}</div>`
+  }).join('')
+  const source = `https://github.com/${repo}/pull/${number}/files`
+  const truncated = lines.length > MAX_DIFF_LINES || clippedLine
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>
+    body { margin: 32px; color: #182235; background: #fff; font: 16px system-ui, sans-serif; }
+    h1 { font-size: 24px; margin: 0 0 8px; } p { color: #42536a; margin: 8px 0 16px; }
+    pre { white-space: pre; overflow: hidden; margin: 0; border: 1px solid #d5dce5;
+      font: 14px/1.45 ui-monospace, Consolas, monospace; tab-size: 4; }
+    pre div { min-height: 1.45em; padding: 0 10px; }
+    .header { background: #edf2fb; color: #164982; }
+    .addition { background: #eaf8ef; color: #146935; }
+    .deletion { background: #fff0ee; color: #952d22; }
+  </style><h1>${escape(repo)} · PR #${number}</h1>
+  <p>${escape(source)}${truncated ? ' · 预览已截断，完整 diff 请打开原链接' : ''}</p>
+  ${rows ? `<pre>${rows}</pre>` : '<p>此 PR 没有可显示的差异。</p>'}</html>`
 }
 
 export async function screenshotIssue(
   ctx: Context,
   repo: string,
   number: number,
-  config: Config
+  config: Config,
+  view: IssueView = 'discussion'
 ): Promise<Buffer | null> {
   const puppet = (ctx as any).puppeteer
   if (!puppet) return null
 
-  const url = buildIssueUrl(repo, number, config.githubProxy)
+  const url = buildIssueUrl(repo, number, config.githubProxy, view)
+  const sourceUrl = view === 'files' ? url.replace(/\/files$/, '.diff') : url
   const width = config.issueScreenshot.viewportWidth || 1280
   const timeout = config.issueScreenshot.timeout || 15000
 
   const page = await puppet.page()
   try {
     await page.setViewport({width, height: 900})
-    const response = await page.goto(url, {waitUntil: 'domcontentloaded', timeout})
+    const response = await page.goto(sourceUrl, {waitUntil: 'domcontentloaded', timeout})
     if (!response) {
       throw new Error('页面加载失败: 未获取到 HTTP 响应')
     }
@@ -60,8 +96,16 @@ export async function screenshotIssue(
       throw new Error(`页面加载失败: HTTP ${status}。此问题通常是暂时性的，请稍后重试。`)
     }
 
-    // GitHub 会持续发起动态请求，不能依赖 networkidle2 判断内容是否就绪。
-    // DOM 加载后只等待截图必需的 issue 标题，避免无关请求拖慢截图。
+    if (view === 'files') {
+      const diff: string = await response.text()
+      if (diff.trim() && !diff.startsWith('diff --git ')) {
+        throw new Error('未获取到 PR 的原始 diff，请打开原链接查看 Files changed。')
+      }
+      await page.goto('about:blank', {waitUntil: 'domcontentloaded', timeout})
+      await page.setContent(renderDiff(repo, number, diff, width), {waitUntil: 'load', timeout})
+      return await page.screenshot({type: 'png', fullPage: true}) as Buffer
+    }
+
     await page.waitForSelector(ISSUE_TITLE_SELECTOR, {
       timeout: Math.min(timeout, CONTENT_READY_TIMEOUT),
     }).catch(() => {
@@ -154,11 +198,11 @@ export function registerIssueLookupCommands(ctx: Context, config: Config) {
     const content = session.content?.trim() ?? ''
     const reference = parseGitHubIssueUrl(content)
     if (reference) {
-      if (!config.issueScreenshot.enabled) return
+      if (!config.issueScreenshot.enabled || !(ctx as any).puppeteer) return next()
 
       await session.send('正在截图...')
       try {
-        const buf = await screenshotIssue(ctx, reference.repo, reference.number, config)
+        const buf = await screenshotIssue(ctx, reference.repo, reference.number, config, reference.view)
         if (!buf) {
           logger.warn(`puppeteer 服务不可用，跳过 GitHub 链接截图`)
           return
@@ -168,7 +212,8 @@ export function registerIssueLookupCommands(ctx: Context, config: Config) {
       } catch (err: any) {
         const msg = err instanceof Error ? err.message : String(err)
         logger.error(`截图 ${reference.repo}#${reference.number} 失败: ${msg}`)
-        await session.send(`❌ 获取 Issue #${reference.number} 失败: ${msg}`)
+        const subject = reference.view === 'files' ? 'PR' : 'Issue'
+        await session.send(`❌ 获取 ${subject} #${reference.number} 失败: ${msg}`)
       }
       return
     }

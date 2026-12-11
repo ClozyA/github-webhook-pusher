@@ -40,14 +40,16 @@ npm install koishi-plugin-github-webhook-pusher
 | `forwardGroupMessages` | boolean | `false` | 群聊是否使用聊天记录（合并转发）形式推送 |
 | `forwardBatchSeconds` | number | `3` | 合并转发聚合窗口（秒），`0` 表示每个事件单独发送 |
 | `concurrency` | number | `5` | 消息推送并发数 |
-| `deliveryRetentionDays` | number | `30` | 投递记录保留天数（<=0 表示不清理） |
+| `deliveryRetentionDays` | number | `30` | 已完成投递记录的保留天数（<=0 表示不清理） |
 | `deliveryCleanupIntervalHours` | number | `24` | 投递记录清理间隔（小时） |
 | `githubProxy` | string | `''` | GitHub 访问代理前缀，如 `https://gh.072118.xyz`（结尾不加斜杠），留空直连 github.com |
 | `issueScreenshot.enabled` | boolean | `false` | 启用 Issue 截图功能（需安装 puppeteer 服务） |
 | `issueScreenshot.timeout` | number | `15000` | 页面加载超时（毫秒） |
 | `issueScreenshot.viewportWidth` | number | `1280` | 截图视口宽度（像素） |
 
-启用私聊或群聊合并转发后，插件会按“平台 + 会话”分别聚合事件。聚合窗口从第一条事件到达时开始，不会因后续事件持续延长；发送失败时会自动回退为一条合并的普通文本消息。
+Webhook 接收后会先将待发通知写入数据库，成功接收的响应中用 `queued` 表示已排队的目标数。发送失败只重试对应目标，重启后继续处理待发通知。
+
+启用私聊或群聊合并转发后，插件会按平台、机器人和会话分别聚合事件。聚合窗口从第一条事件到达时开始，后续事件不会延长窗口。合并转发失败时会回退到普通文本消息。
 
 ### 配置示例
 
@@ -142,6 +144,8 @@ https://your-koishi-server.com/github/webhook
 | `gh.unsub <repo>` | 取消订阅（交互式选择事件，可整体取消） | `gh.unsub koishijs/koishi` |
 | `gh.list` | 列出当前会话的所有订阅 | `gh.list` |
 
+创建订阅时可回复 `default`，使用 `defaultEvents` 配置的事件。订阅记录会保存接收命令的机器人。旧记录可以通过再次执行 `gh.sub` 更新机器人归属。
+
 ### Issue 截图查询（管理员绑定，所有人触发）
 
 管理员为当前群聊/私聊绑定一个仓库后，任何人发送 `#<编号>` 即可查看对应 Issue/PR。
@@ -153,7 +157,7 @@ https://your-koishi-server.com/github/webhook
 | `#<编号>` | 截图查看对应 Issue/PR | `#166` |
 
 > 截图功能需要启用 `issueScreenshot.enabled` 并安装 [koishi-plugin-puppeteer](https://www.npmjs.com/package/koishi-plugin-puppeteer)。
-> 未安装 puppeteer 时会降级为直接发送链接。
+> 直接发 Issue 或 PR 链接也可触发截图。发 `/pull/编号/files` 会把原始 diff 渲染成图片，超出图片范围的内容会标记为已截断。
 > 服务器在国内时建议配置 `githubProxy` 代理地址。
 
 ### 工具命令
@@ -307,10 +311,10 @@ npm install koishi-plugin-github-webhook-pusher
 | `forwardGroupMessages` | boolean | `false` | 群聊是否使用聊天记录（合并转发）形式推送 |
 | `forwardBatchSeconds` | number | `3` | 合并转发聚合窗口（秒），`0` 表示每个事件单独发送 |
 | `concurrency` | number | `5` | 消息推送并发数 |
-| `deliveryRetentionDays` | number | `30` | 投递记录保留天数（<=0 表示不清理） |
+| `deliveryRetentionDays` | number | `30` | 已完成投递记录的保留天数（<=0 表示不清理） |
 | `deliveryCleanupIntervalHours` | number | `24` | 投递记录清理间隔（小时） |
 
-启用私聊或群聊合并转发后，插件会按“平台 + 会话”分别聚合事件。聚合窗口从第一条事件到达时开始，不会因后续事件持续延长；发送失败时会自动回退为一条合并的普通文本消息。
+启用私聊或群聊合并转发后，插件会按平台、机器人和会话聚合事件。已接收的待发通知保存在数据库中，发送失败时按目标重试。
 
 ### 配置示例
 

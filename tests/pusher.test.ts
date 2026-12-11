@@ -1,41 +1,19 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
-import {pushMessage, shouldUseForwardMessage, type PushOptions} from '../src/pusher'
+import {drainDeliveries, getDeliveryTargets, shouldUseForwardMessage, type PushOptions} from '../src/pusher'
+import {claimDeliveries, finishDelivery} from '../src/repository/delivery'
+import {queryTargets, type PushTarget} from '../src/repository/subscription'
+import type {Delivery} from '../src/database'
 import type {ParsedEvent} from '../src/types'
 
-const {queryTargetsMock} = vi.hoisted(() => ({
-  queryTargetsMock: vi.fn(),
-}))
-
-vi.mock('../src/repository/subscription', () => ({
-  queryTargets: queryTargetsMock,
-}))
-
 vi.mock('koishi', () => ({
-  h: (
-    type: string,
-    attrs: Record<string, unknown> = {},
-    children: unknown[] = []
-  ) => ({type, attrs, children}),
-  Logger: vi.fn(() => ({
-    debug: vi.fn(),
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-  })),
+  h: (type: string, attrs: Record<string, unknown> = {}, children: unknown[] = []) => ({type, attrs, children}),
+  Logger: vi.fn(() => ({warn: vi.fn(), error: vi.fn()})),
 }))
+vi.mock('../src/repository/subscription', () => ({queryTargets: vi.fn()}))
+vi.mock('../src/repository/delivery', () => ({claimDeliveries: vi.fn(), finishDelivery: vi.fn()}))
 
-const groupTarget = {
-  platform: 'onebot',
-  channelId: '123456',
-  guildId: '123456',
-}
-
-const privateTarget = {
-  platform: 'onebot',
-  channelId: 'private:654321',
-  userId: '654321',
-}
-
+const group = {platform: 'onebot', channelId: 'group', guildId: 'group'}
+const privateChat = {platform: 'onebot', channelId: 'private:123'}
 const options: PushOptions = {
   concurrency: 5,
   forwardPrivateMessages: false,
@@ -43,171 +21,128 @@ const options: PushOptions = {
   forwardBatchSeconds: 3,
 }
 
-function createEvent(actor: string, action: 'created' | 'deleted' = 'created'): ParsedEvent {
-  return {
+async function createDelivery(
+  id: string,
+  actor: string,
+  targets: PushTarget[],
+  config = options
+): Promise<Delivery> {
+  const payload: ParsedEvent = {
     type: 'star',
     displayType: 'Star',
-    repo: 'AUTO-MAS-Project/AUTO-MAS',
+    repo: 'owner/repo',
     actor,
-    action,
-    url: 'https://github.com/AUTO-MAS-Project/AUTO-MAS',
-    starCount: action === 'created' ? 1234 : 1233,
+    action: 'created',
+    url: 'https://github.com/owner/repo',
+    starCount: 1,
+  }
+  const receivedAt = new Date()
+  vi.mocked(queryTargets).mockResolvedValueOnce(targets)
+  return {
+    deliveryId: id,
+    repo: payload.repo,
+    event: payload.type,
+    receivedAt,
+    payload,
+    targets: await getDeliveryTargets({} as any, payload, config, receivedAt),
+    pending: true,
+    nextAttemptAt: receivedAt,
+    leaseUntil: new Date(0),
+    leaseId: 'test-lease',
   }
 }
 
 function createContext(sendMessage = vi.fn().mockResolvedValue([])) {
-  return {
-    bots: [{platform: 'onebot', sendMessage}],
-    setTimeout(callback: () => void, delay: number) {
-      const timer = setTimeout(callback, delay)
-      return () => clearTimeout(timer)
-    },
-  }
+  return {bots: [{platform: 'onebot', selfId: 'bot-1', sendMessage}]}
 }
 
-describe('forward target selection', () => {
-  it('uses independent switches for private and group conversations', () => {
-    expect(shouldUseForwardMessage(groupTarget, {
-      forwardPrivateMessages: true,
-      forwardGroupMessages: false,
-    })).toBe(false)
-    expect(shouldUseForwardMessage(privateTarget, {
-      forwardPrivateMessages: true,
-      forwardGroupMessages: false,
-    })).toBe(true)
-  })
-})
-
-describe('pushMessage forward batching', () => {
+describe('durable push queue', () => {
   beforeEach(() => {
+    vi.clearAllMocks()
     vi.useFakeTimers()
-    queryTargetsMock.mockReset()
+    vi.setSystemTime(new Date('2026-12-11T00:00:00Z'))
+  })
+  afterEach(() => vi.useRealTimers())
+
+  it('uses independent switches for private and group conversations', () => {
+    const config = {...options, forwardPrivateMessages: true}
+    expect(shouldUseForwardMessage(group, config)).toBe(false)
+    expect(shouldUseForwardMessage(privateChat, config)).toBe(true)
   })
 
-  afterEach(() => {
-    vi.clearAllTimers()
-    vi.useRealTimers()
+  it('sends plain text without batching and normalizes fractional worker counts', async () => {
+    const ctx = createContext()
+    const delivery = await createDelivery('1', 'alice', [group, privateChat])
+    vi.mocked(claimDeliveries).mockResolvedValue([delivery])
+    await drainDeliveries(ctx as any, 1.5)
+    expect(ctx.bots[0].sendMessage).toHaveBeenCalledTimes(2)
+    expect(ctx.bots[0].sendMessage.mock.calls[0][1][0]).toMatchObject({type: 'text'})
+    expect(finishDelivery).toHaveBeenCalledWith(ctx, expect.objectContaining({targets: []}))
   })
 
-  it('keeps the existing plain-text behavior when group forwarding is disabled', async () => {
-    const sendMessage = vi.fn().mockResolvedValue([])
-    const ctx = createContext(sendMessage)
-    queryTargetsMock.mockResolvedValue([groupTarget])
-
-    const results = await pushMessage(ctx as any, createEvent('ClozyA'), options)
-
-    expect(results).toEqual([{target: groupTarget, success: true}])
-    expect(sendMessage).toHaveBeenCalledOnce()
-    expect(sendMessage.mock.calls[0][1][0]).toMatchObject({type: 'text'})
-  })
-
-  it('collects events arriving in the fixed window into one group forward', async () => {
-    const sendMessage = vi.fn().mockResolvedValue([])
-    const ctx = createContext(sendMessage)
-    const forwardOptions = {...options, forwardGroupMessages: true}
-    queryTargetsMock
-      .mockResolvedValueOnce([{...groupTarget, userId: 'subscriber-a'}])
-      .mockResolvedValueOnce([{...groupTarget, userId: 'subscriber-b'}])
-
-    const first = await pushMessage(ctx as any, createEvent('ClozyA'), forwardOptions)
+  it('keeps the original batching deadline and separates groups', async () => {
+    const ctx = createContext()
+    const config = {...options, forwardGroupMessages: true}
+    const first = await createDelivery('1', 'alice', [group, {...group, channelId: 'other'}], config)
     await vi.advanceTimersByTimeAsync(2000)
-    const second = await pushMessage(
-      ctx as any,
-      createEvent('octocat', 'deleted'),
-      forwardOptions
-    )
-
-    expect(first[0].queued).toBe(true)
-    expect(second[0].queued).toBe(true)
-    expect(sendMessage).not.toHaveBeenCalled()
-
-    await vi.advanceTimersByTimeAsync(999)
-    expect(sendMessage).not.toHaveBeenCalled()
-
-    await vi.advanceTimersByTimeAsync(1)
-    expect(sendMessage).toHaveBeenCalledOnce()
-    expect(sendMessage).toHaveBeenCalledWith(
-      groupTarget.channelId,
-      expect.any(Array),
-      groupTarget.guildId
-    )
-
-    const [forward] = sendMessage.mock.calls[0][1]
-    expect(forward).toMatchObject({type: 'message', attrs: {forward: true}})
-    expect(forward.children).toHaveLength(2)
+    const second = await createDelivery('2', 'bob', [group], config)
+    vi.mocked(claimDeliveries).mockResolvedValue([first, second])
+    await drainDeliveries(ctx as any, 1)
+    expect(ctx.bots[0].sendMessage).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1000)
+    await drainDeliveries(ctx as any, 1)
+    const calls = ctx.bots[0].sendMessage.mock.calls
+    expect(calls).toHaveLength(2)
+    expect(calls[0][0]).toBe(group.channelId)
+    expect(calls[0][1][0]).toMatchObject({type: 'message', attrs: {forward: true}})
+    expect(calls[0][1][0].children).toHaveLength(2)
+    expect(calls[1][0]).toBe('other')
   })
 
-  it('sends private forwards immediately when the window is zero', async () => {
-    const sendMessage = vi.fn().mockResolvedValue([])
+  it('sends private forwards immediately when the window is zero and falls back to text', async () => {
+    const sendMessage = vi.fn().mockRejectedValueOnce(new Error('no forward support')).mockResolvedValue([])
     const ctx = createContext(sendMessage)
-    queryTargetsMock.mockResolvedValue([privateTarget])
-
-    const results = await pushMessage(ctx as any, createEvent('ClozyA'), {
-      ...options,
-      forwardPrivateMessages: true,
-      forwardBatchSeconds: 0,
-    })
-
-    expect(results[0].queued).toBeUndefined()
-    expect(sendMessage).toHaveBeenCalledOnce()
-    expect(sendMessage.mock.calls[0][1][0]).toMatchObject({
-      type: 'message',
-      attrs: {forward: true},
-    })
-  })
-
-  it('falls back for an immediate private forward when the window is zero', async () => {
-    const sendMessage = vi.fn()
-      .mockRejectedValueOnce(new Error('forward is unavailable'))
-      .mockResolvedValueOnce([])
-    const ctx = createContext(sendMessage)
-    queryTargetsMock.mockResolvedValue([privateTarget])
-
-    const results = await pushMessage(ctx as any, createEvent('ClozyA'), {
-      ...options,
-      forwardPrivateMessages: true,
-      forwardBatchSeconds: 0,
-    })
-
-    expect(results).toEqual([{target: privateTarget, success: true}])
+    const config = {...options, forwardPrivateMessages: true, forwardBatchSeconds: 0}
+    vi.mocked(claimDeliveries).mockResolvedValue([await createDelivery('1', 'alice', [privateChat], config)])
+    await drainDeliveries(ctx as any, 1)
     expect(sendMessage).toHaveBeenCalledTimes(2)
+    expect(sendMessage.mock.calls[0][1][0]).toMatchObject({type: 'message', attrs: {forward: true}})
     expect(sendMessage.mock.calls[1][1][0]).toMatchObject({type: 'text'})
   })
 
-  it('keeps batches from different conversations separate', async () => {
-    const sendMessage = vi.fn().mockResolvedValue([])
+  it('falls back to one combined text message when a batch cannot be forwarded', async () => {
+    const sendMessage = vi.fn().mockRejectedValueOnce(new Error('no forward support')).mockResolvedValue([])
     const ctx = createContext(sendMessage)
-    const otherTarget = {...groupTarget, channelId: '789012', guildId: '789012'}
-    const forwardOptions = {...options, forwardGroupMessages: true}
-    queryTargetsMock
-      .mockResolvedValueOnce([groupTarget])
-      .mockResolvedValueOnce([otherTarget])
-
-    await pushMessage(ctx as any, createEvent('ClozyA'), forwardOptions)
-    await pushMessage(ctx as any, createEvent('octocat'), forwardOptions)
+    const config = {...options, forwardGroupMessages: true}
+    const first = await createDelivery('1', 'alice', [group], config)
+    const second = await createDelivery('2', 'bob', [group], config)
+    vi.mocked(claimDeliveries).mockResolvedValue([first, second])
     await vi.advanceTimersByTimeAsync(3000)
-
+    await drainDeliveries(ctx as any, 1)
     expect(sendMessage).toHaveBeenCalledTimes(2)
-    expect(sendMessage.mock.calls.map(call => call[0]).sort()).toEqual([
-      groupTarget.channelId,
-      otherTarget.channelId,
-    ].sort())
+    expect(sendMessage.mock.calls[1][1][0]).toMatchObject({
+      type: 'text', attrs: {content: expect.stringMatching(/alice[\s\S]+bob/)},
+    })
   })
 
-  it('falls back to one combined text message when forwarding fails', async () => {
-    const sendMessage = vi.fn()
-      .mockRejectedValueOnce(new Error('forward is unavailable'))
-      .mockResolvedValueOnce([])
-    const ctx = createContext(sendMessage)
-    const forwardOptions = {...options, forwardGroupMessages: true}
-    queryTargetsMock.mockResolvedValue([groupTarget])
-
-    await pushMessage(ctx as any, createEvent('ClozyA'), forwardOptions)
-    await pushMessage(ctx as any, createEvent('octocat', 'deleted'), forwardOptions)
-    await vi.advanceTimersByTimeAsync(3000)
-
-    expect(sendMessage).toHaveBeenCalledTimes(2)
-    expect(sendMessage.mock.calls[1][1][0]).toMatchObject({type: 'text'})
-    expect(sendMessage.mock.calls[1][1][0].attrs.content).toContain('──────────')
+  it('persists only failed targets for retry and sends through the subscribed bot', async () => {
+    const firstBot = vi.fn().mockResolvedValue([])
+    const secondBot = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue([])
+    const ctx = createContext(firstBot)
+    ctx.bots.push({platform: 'onebot', selfId: 'bot-2', sendMessage: secondBot})
+    const delivery = await createDelivery('1', 'alice', [
+      {...group, botId: 'bot-1'},
+      {...privateChat, botId: 'bot-2'},
+    ])
+    vi.mocked(claimDeliveries).mockResolvedValue([delivery])
+    await drainDeliveries(ctx as any, 5)
+    expect(firstBot).toHaveBeenCalledWith(group.channelId, expect.any(Array), group.guildId)
+    expect(secondBot).toHaveBeenCalledWith(privateChat.channelId, expect.any(Array), undefined)
+    expect(delivery.targets).toEqual([expect.objectContaining({botId: 'bot-2', attempts: 1})])
+    await vi.advanceTimersByTimeAsync(2000)
+    await drainDeliveries(ctx as any, 5)
+    expect(firstBot).toHaveBeenCalledOnce()
+    expect(secondBot).toHaveBeenCalledTimes(2)
+    expect(delivery.targets).toHaveLength(0)
   })
 })

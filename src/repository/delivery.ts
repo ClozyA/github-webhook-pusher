@@ -1,70 +1,78 @@
-/**
- * 投递记录数据访问层
- * 需求: 1.6
- */
-
+import {randomUUID} from 'node:crypto'
 import {Context} from 'koishi'
-import {Delivery} from '../database'
+import type {Delivery, DeliveryTarget} from '../database'
+import type {ParsedEvent} from '../types'
 
-/**
- * 记录投递
- * 需求 1.6: 记录 Delivery ID 用于去重
- * @param ctx Koishi 上下文
- * @param deliveryId GitHub Delivery ID
- * @param repo 仓库名 (owner/repo)
- * @param event 事件类型
- * @returns 创建的投递记录
- */
+const UNLEASED = new Date(0)
+const LEASE_MS = 5 * 60_000
+
+export async function getDelivery(ctx: Context, deliveryId: string): Promise<Delivery | undefined> {
+  const [delivery] = await ctx.database.get('github_deliveries', {deliveryId})
+  return delivery
+}
+
 export async function recordDelivery(
   ctx: Context,
   deliveryId: string,
-  repo: string,
-  event: string
-): Promise<Delivery> {
-  const now = new Date()
+  payload: ParsedEvent,
+  targets: DeliveryTarget[],
+  receivedAt: Date
+): Promise<boolean> {
+  try {
+    await ctx.database.create('github_deliveries', {
+      deliveryId,
+      repo: payload.repo,
+      event: payload.type,
+      receivedAt,
+      payload: targets.length ? payload : null,
+      targets,
+      pending: targets.length > 0,
+      nextAttemptAt: receivedAt,
+      leaseUntil: UNLEASED,
+      leaseId: '',
+    })
+    return true
+  } catch (error) {
+    // The primary key also deduplicates concurrent webhook requests.
+    if (await getDelivery(ctx, deliveryId)) return false
+    throw error
+  }
+}
 
-  await ctx.database.create('github_deliveries', {
-    deliveryId,
-    repo,
-    event,
-    receivedAt: now,
+export async function claimDeliveries(ctx: Context, now: Date): Promise<Delivery[]> {
+  const available = {pending: true, nextAttemptAt: {$lte: now}, leaseUntil: {$lte: now}}
+  const candidates = await ctx.database.get('github_deliveries', available, {
+    limit: 100,
+    sort: {receivedAt: 'asc', deliveryId: 'asc'},
   })
-
-  const [created] = await ctx.database.get('github_deliveries', {deliveryId})
-  return created
+  const claimed: Delivery[] = []
+  const leaseId = randomUUID()
+  const leaseUntil = new Date(now.getTime() + LEASE_MS)
+  for (const {deliveryId} of candidates) {
+    const result = await ctx.database.set('github_deliveries', {deliveryId, ...available}, {leaseId, leaseUntil})
+    if (!(result.modified ?? result.matched)) continue
+    // Read the latest targets under the lease rather than using the candidate snapshot.
+    const delivery = await getDelivery(ctx, deliveryId)
+    if (delivery?.leaseId === leaseId) claimed.push(delivery)
+  }
+  return claimed
 }
 
-/**
- * 检查是否已投递
- * 需求 1.6: 检查 Delivery ID 是否已处理过，用于去重
- * @param ctx Koishi 上下文
- * @param deliveryId GitHub Delivery ID
- * @returns 是否已投递
- */
-export async function isDelivered(ctx: Context, deliveryId: string): Promise<boolean> {
-  const deliveries = await ctx.database.get('github_deliveries', {deliveryId})
-  return deliveries.length > 0
+export async function finishDelivery(ctx: Context, delivery: Delivery): Promise<void> {
+  const {deliveryId, leaseId, targets} = delivery
+  await ctx.database.set('github_deliveries', {deliveryId, leaseId}, {
+    payload: targets.length ? delivery.payload : null,
+    targets,
+    pending: targets.length > 0,
+    nextAttemptAt: targets.length ? new Date(Math.min(...targets.map(target => target.retryAt))) : UNLEASED,
+    leaseUntil: UNLEASED,
+    leaseId: '',
+  })
 }
 
-/**
- * 获取投递记录
- * @param ctx Koishi 上下文
- * @param deliveryId GitHub Delivery ID
- * @returns 投递记录，不存在返回 null
- */
-export async function getDelivery(ctx: Context, deliveryId: string): Promise<Delivery | null> {
-  const deliveries = await ctx.database.get('github_deliveries', {deliveryId})
-  return deliveries.length > 0 ? deliveries[0] : null
-}
-
-/**
- * 清理旧的投递记录
- * @param ctx Koishi 上下文
- * @param beforeDate 清理此日期之前的记录
- * @returns 清理的记录数
- */
 export async function cleanupDeliveries(ctx: Context, beforeDate: Date): Promise<number> {
   const result = await ctx.database.remove('github_deliveries', {
+    pending: false,
     receivedAt: {$lt: beforeDate},
   })
   return result.removed ?? 0

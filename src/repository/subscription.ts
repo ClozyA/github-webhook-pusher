@@ -11,6 +11,7 @@ import {EventType} from '../types'
 export interface PushTarget {
   platform: string
   channelId: string
+  botId?: string
   guildId?: string
   userId?: string
 }
@@ -19,6 +20,7 @@ export interface PushTarget {
 export interface SessionIdentifier {
   platform: string
   channelId: string
+  botId?: string
   guildId?: string
   userId?: string
 }
@@ -56,6 +58,7 @@ export async function createSubscription(
     channelId: session.channelId,
     guildId: session.guildId || '',
     userId: session.userId || '',
+    botId: session.botId || '',
     repo,
     events: defaultEvents,
     enabled: true,
@@ -152,6 +155,7 @@ export async function updateEvents(
     repo,
   }, {
     events,
+    ...(session.botId ? {botId: session.botId} : {}),
     updatedAt: new Date(),
   })
   return (result.modified ?? 0) > 0
@@ -183,6 +187,7 @@ export async function queryTargets(
     .map(sub => ({
       platform: sub.platform,
       channelId: sub.channelId,
+      botId: sub.botId || undefined,
       guildId: sub.guildId || undefined,
       userId: sub.userId || undefined,
     }))

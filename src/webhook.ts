@@ -3,14 +3,15 @@
  * 需求: 1.1-1.6, 2.6, 9.1-9.6
  */
 
+import {randomUUID} from 'node:crypto'
 import {Context, Logger} from 'koishi'
 import type {Context as KoaContext} from 'koa'
 import {Config} from './config'
 import {verifySignature} from './signature'
 import {parseEvent} from './parser'
 import {isBotPayload} from './bot'
-import {pushEvent} from './pusher'
-import {isDelivered, isTrusted, recordDelivery} from './repository'
+import {getDeliveryTargets} from './pusher'
+import {getDelivery, isTrusted, recordDelivery} from './repository'
 
 // 声明 server 服务类型
 declare module 'koishi' {
@@ -150,7 +151,7 @@ export function registerWebhook(ctx: Context, config: Config) {
 
       // 需求 1.6: 去重检查
       if (deliveryId) {
-        const isDuplicate = await isDelivered(ctx, deliveryId)
+        const isDuplicate = await getDelivery(ctx, deliveryId)
         if (isDuplicate) {
           logger.info(`跳过重复请求: ${deliveryId}`)
           koaCtx.status = 200
@@ -180,24 +181,21 @@ export function registerWebhook(ctx: Context, config: Config) {
         return
       }
 
-      // 需求 1.6: 记录投递（在处理前记录，防止重复处理）
-      if (deliveryId) {
-        await recordDelivery(ctx, deliveryId, repo, eventName)
+      const receivedAt = new Date()
+      const targets = await getDeliveryTargets(ctx, event, config, receivedAt)
+      const accepted = await recordDelivery(ctx, deliveryId || randomUUID(), event, targets, receivedAt)
+      if (!accepted) {
+        koaCtx.status = 200
+        koaCtx.body = {status: 'duplicate'} as WebhookResponse
+        return
       }
 
-      // 推送消息
-      const result = await pushEvent(ctx, event, config)
-
-      // 需求 9.4: 记录推送结果
-      const elapsed = Date.now() - startTime
-      logger.info(`处理完成: 推送 ${result.pushed} 成功, ${result.queued} 已排队, ${result.failed} 失败 (${elapsed}ms)`)
-
-      // 需求 1.5: 返回成功响应
+      logger.info(`已持久化 ${targets.length} 个推送目标 (${Date.now() - startTime}ms)`)
       koaCtx.status = 200
       koaCtx.body = {
         status: 'ok',
-        pushed: result.pushed,
-        queued: result.queued,
+        pushed: 0,
+        queued: targets.length,
       } as WebhookResponse
 
     } catch (error) {
@@ -235,12 +233,12 @@ async function getRawBody(koaCtx: any): Promise<string | null> {
 
   // 否则从流中读取
   return new Promise((resolve, reject) => {
-    let data = ''
+    const chunks: Buffer[] = []
     koaCtx.req.on('data', (chunk: Buffer) => {
-      data += chunk.toString()
+      chunks.push(Buffer.from(chunk))
     })
     koaCtx.req.on('end', () => {
-      resolve(data)
+      resolve(Buffer.concat(chunks).toString('utf8'))
     })
     koaCtx.req.on('error', reject)
   })

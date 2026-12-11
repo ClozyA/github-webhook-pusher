@@ -131,7 +131,7 @@ describe('registerIssueLookupCommands', () => {
     expect(session.send).toHaveBeenCalledWith('image-element')
   })
 
-  it('does not send a parsed link when GitHub issue URL screenshots are disabled', async () => {
+  it('allows later middleware to handle a link when screenshots are disabled', async () => {
     const ctx = createCtx()
     registerIssueLookupCommands(ctx as any, {
       ...config,
@@ -151,7 +151,7 @@ describe('registerIssueLookupCommands', () => {
 
     await handler(session, next)
 
-    expect(next).not.toHaveBeenCalled()
+    expect(next).toHaveBeenCalledOnce()
     expect(session.send).not.toHaveBeenCalled()
   })
 
@@ -184,5 +184,69 @@ describe('registerIssueLookupCommands', () => {
       timeout: 15000,
     })
     expect(session.send).toHaveBeenCalledWith('image-element')
+  })
+
+  it('retrieves the raw PR diff through the proxy and renders it before taking a screenshot', async () => {
+    vi.mocked(h).mockReturnValue('image-element' as any)
+    let markDiffReady!: (diff: string) => void
+    const diffReady = new Promise<string>(resolve => { markDiffReady = resolve })
+    const text = vi.fn(() => diffReady)
+    const page = {
+      setViewport: vi.fn(),
+      goto: vi.fn().mockResolvedValue({status: () => 200, text}),
+      setContent: vi.fn().mockResolvedValue(undefined),
+      screenshot: vi.fn().mockResolvedValue(Buffer.from('png')),
+      close: vi.fn(),
+    }
+    const ctx = createCtx(page)
+    registerIssueLookupCommands(ctx as any, {...config, githubProxy: 'https://proxy.example/'})
+    const handler = ctx.middleware.mock.calls[0][0]
+    const session = {
+      content: '看看 https://github.com/owner/repo/pull/212/files。',
+      send: vi.fn(),
+    }
+
+    const pending = handler(session, vi.fn())
+    await vi.waitFor(() => {
+      expect(text).toHaveBeenCalledOnce()
+    })
+    expect(page.goto).toHaveBeenCalledWith('https://proxy.example/owner/repo/pull/212.diff', {
+      waitUntil: 'domcontentloaded',
+      timeout: 15000,
+    })
+    expect(page.screenshot).not.toHaveBeenCalled()
+
+    markDiffReady('diff --git a/test.ts b/test.ts\n+<script>alert(1)</script>\ndiff --git a/another.ts b/another.ts\n+another change\n')
+    await pending
+
+    expect(page.setContent).toHaveBeenCalledWith(expect.stringContaining('&lt;script&gt;'), {
+      waitUntil: 'load',
+      timeout: 15000,
+    })
+    expect(page.setContent.mock.calls[0][0]).toContain('another change')
+    expect(page.screenshot).toHaveBeenCalledOnce()
+    expect(session.send).toHaveBeenCalledWith('image-element')
+  })
+
+  it('rejects a proxy error page returned in place of a diff', async () => {
+    const page = {
+      setViewport: vi.fn(),
+      goto: vi.fn().mockResolvedValue({status: () => 200, text: async () => '<html>Proxy error</html>'}),
+      screenshot: vi.fn(),
+      close: vi.fn(),
+    }
+    const ctx = createCtx(page)
+    registerIssueLookupCommands(ctx as any, config)
+    const handler = ctx.middleware.mock.calls[0][0]
+    const session = {
+      content: 'https://github.com/owner/repo/pull/212/files',
+      send: vi.fn(),
+    }
+
+    await handler(session, vi.fn())
+
+    expect(page.screenshot).not.toHaveBeenCalled()
+    expect(page.close).toHaveBeenCalledOnce()
+    expect(session.send).toHaveBeenCalledWith('❌ 获取 PR #212 失败: 未获取到 PR 的原始 diff，请打开原链接查看 Files changed。')
   })
 })

@@ -1,5 +1,6 @@
 import {Context} from 'koishi'
-import {EventType} from './types'
+import {EventType, ParsedEvent} from './types'
+import type {PushTarget} from './repository/subscription'
 
 declare module 'koishi' {
   interface Tables {
@@ -24,6 +25,7 @@ export interface Subscription {
   channelId: string
   guildId: string
   userId: string
+  botId: string
   repo: string
   events: EventType[]  // JSON 序列化
   enabled: boolean
@@ -31,11 +33,24 @@ export interface Subscription {
   updatedAt: Date
 }
 
+export interface DeliveryTarget extends PushTarget {
+  forward: boolean
+  batchMs: number
+  attempts: number
+  retryAt: number
+}
+
 export interface Delivery {
   deliveryId: string
   repo: string
   event: string
   receivedAt: Date
+  payload: ParsedEvent | null
+  targets: DeliveryTarget[]
+  pending: boolean
+  nextAttemptAt: Date
+  leaseUntil: Date
+  leaseId: string
 }
 
 export interface IssueBinding {
@@ -68,6 +83,7 @@ export function extendDatabase(ctx: Context) {
     channelId: 'string',
     guildId: 'string',
     userId: 'string',
+    botId: 'string',
     repo: 'string',
     events: 'json',
     enabled: 'boolean',
@@ -83,6 +99,12 @@ export function extendDatabase(ctx: Context) {
     repo: 'string',
     event: 'string',
     receivedAt: 'timestamp',
+    payload: {type: 'json', initial: null},
+    targets: {type: 'json', initial: []},
+    pending: {type: 'boolean', initial: false},
+    nextAttemptAt: {type: 'timestamp', initial: new Date(0)},
+    leaseUntil: {type: 'timestamp', initial: new Date(0)},
+    leaseId: 'string',
   }, {
     primary: 'deliveryId',
   })

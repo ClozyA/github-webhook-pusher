@@ -72,8 +72,8 @@ export const Config: Schema<Config> = Schema.object({
   forwardGroupMessages: Schema.boolean().default(false).description('群聊使用聊天记录（合并转发）形式推送'),
   forwardBatchSeconds: Schema.number().min(0).max(60).step(1).default(3)
     .description('合并转发聚合窗口（秒）；0 表示不等待，每个事件单独发送'),
-  concurrency: Schema.number().default(5).description('推送并发数'),
-  deliveryRetentionDays: Schema.number().default(30).description('投递记录保留天数（<=0 表示不清理）'),
+  concurrency: Schema.number().min(1).step(1).default(5).description('推送并发数'),
+  deliveryRetentionDays: Schema.number().default(30).description('已完成投递记录的保留天数（<=0 表示不清理）'),
   deliveryCleanupIntervalHours: Schema.number().default(24).description('投递记录清理间隔（小时）'),
   githubProxy: Schema.string().default('').description('GitHub 访问代理前缀，如 https://gh.072118.xyz（结尾不加斜杠），留空直连 github.com'),
   issueScreenshot: Schema.object({

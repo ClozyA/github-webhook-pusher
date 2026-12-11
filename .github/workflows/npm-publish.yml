@@ -2,230 +2,142 @@ name: Release & Publish
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
+  create:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号 (留空则使用 package.json 中的版本)'
+        description: '可选，必须与所选提交的 package.json 一致'
         required: false
         type: string
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
+
+concurrency:
+  group: npm-release-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  PACKAGE_NAME: koishi-plugin-github-webhook-pusher
 
 jobs:
-  # ============================================
-  # 构建与测试
-  # ============================================
   build:
-    name: 🔨 Build & Test
+    name: Build & Test
+    if: github.event_name != 'create' || (github.event.ref_type == 'branch' && startsWith(github.event.ref, 'release/v'))
     runs-on: ubuntu-latest
-    steps:
-      - name: 📥 Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: 📦 Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org/
-
-      - name: 📥 Install dependencies
-        run: npm ci
-
-      - name: 🔍 Type check
-        run: npx tsc -p tsconfig.github.json --noEmit
-
-      - name: 🧪 Run tests
-        run: npm test
-        continue-on-error: true
-
-      - name: 🔨 Build
-        run: npm run build:ci
-
-      - name: 📤 Upload build artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: lib-output
-          path: lib/
-          retention-days: 7
-
-
-  # ============================================
-  # 创建 GitHub Release
-  # ============================================
-  release:
-    name: 🚀 Create Release
-    needs: build
-    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
-      tag_name: ${{ steps.version.outputs.tag_name }}
+      tag: ${{ steps.version.outputs.tag }}
+      dist_tag: ${{ steps.version.outputs.dist_tag }}
     steps:
-      - name: 📥 Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: 📥 Download build artifacts
-        uses: actions/download-artifact@v7
+      - uses: actions/setup-node@v6
         with:
-          name: lib-output
-          path: lib/
+          node-version: 24
 
-      - name: 🏷️ Get version
+      - name: Verify release version
         id: version
-        run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            VERSION="${{ github.ref_name }}"
-            VERSION="${VERSION#v}"
-          else
-            VERSION=$(node -p "require('./package.json').version")
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag_name=v$VERSION" >> "$GITHUB_OUTPUT"
-          echo "📦 Version: $VERSION"
-
-      - name: 📝 Update package.json version
-        if: github.event.inputs.version != ''
-        run: |
-          npm version ${{ steps.version.outputs.version }} --no-git-tag-version
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add package.json package-lock.json
-          git commit -m "chore: bump version to ${{ steps.version.outputs.version }}"
-          git push
-
-      - name: 📝 Generate changelog
-        id: changelog
-        run: |
-          # 获取上一个 tag（排除当前 tag）
-          CURRENT_TAG="${{ steps.version.outputs.tag_name }}"
-          PREV_TAG=$(git tag --sort=-creatordate | grep -v "^${CURRENT_TAG}$" | head -1 || echo "")
-
-          echo "## 📦 版本 v${{ steps.version.outputs.version }}" > CHANGELOG.md
-          echo "" >> CHANGELOG.md
-          echo "发布时间: $(date +'%Y-%m-%d %H:%M:%S UTC')" >> CHANGELOG.md
-          echo "" >> CHANGELOG.md
-
-          if [ -n "$PREV_TAG" ]; then
-            echo "### 📋 更新内容 (自 $PREV_TAG 以来)" >> CHANGELOG.md
-            echo "" >> CHANGELOG.md
-
-            echo "#### ✨ 新功能 (feat)" >> CHANGELOG.md
-            git log $PREV_TAG..HEAD --pretty=format:"- %s (\`%h\`) - %an" --grep="^feat" | head -50 >> CHANGELOG.md || true
-            echo "" >> CHANGELOG.md
-
-            echo "#### 🐛 修复 (fix)" >> CHANGELOG.md
-            git log $PREV_TAG..HEAD --pretty=format:"- %s (\`%h\`) - %an" --grep="^fix" | head -50 >> CHANGELOG.md || true
-            echo "" >> CHANGELOG.md
-
-            echo "#### 📚 文档 (docs)" >> CHANGELOG.md
-            git log $PREV_TAG..HEAD --pretty=format:"- %s (\`%h\`) - %an" --grep="^docs" | head -50 >> CHANGELOG.md || true
-            echo "" >> CHANGELOG.md
-
-            echo "#### 🔧 其他更改" >> CHANGELOG.md
-            git log $PREV_TAG..HEAD --pretty=format:"- %s (\`%h\`) - %an" --invert-grep --grep="^feat" --grep="^fix" --grep="^docs" | head -50 >> CHANGELOG.md || true
-            echo "" >> CHANGELOG.md
-
-            echo "---" >> CHANGELOG.md
-            echo "### 📊 统计" >> CHANGELOG.md
-            COMMIT_COUNT=$(git rev-list --count $PREV_TAG..HEAD)
-            CONTRIBUTORS=$(git log $PREV_TAG..HEAD --pretty=format:"%an" | sort -u | tr '\n' ', ' | sed 's/,$//')
-            echo "- 提交数: $COMMIT_COUNT" >> CHANGELOG.md
-            echo "- 贡献者: $CONTRIBUTORS" >> CHANGELOG.md
-          else
-            echo "### 📋 所有提交" >> CHANGELOG.md
-            git log --pretty=format:"- %s (\`%h\`) - %an" | head -100 >> CHANGELOG.md
-          fi
-
-          echo "" >> CHANGELOG.md
-          echo "---" >> CHANGELOG.md
-          echo "### 📥 安装" >> CHANGELOG.md
-          echo '```bash' >> CHANGELOG.md
-          echo "npm install koishi-plugin-github-webhook-pusher@${{ steps.version.outputs.version }}" >> CHANGELOG.md
-          echo '```' >> CHANGELOG.md
-
-      - name: 📦 Create release package
-        run: |
-          mkdir -p release-package
-          cp -r lib release-package/
-          cp package.json release-package/
-          cp readme.md release-package/ 2>/dev/null || true
-          cp LICENSE release-package/ 2>/dev/null || true
-
-          cd release-package
-          tar -czvf ../koishi-plugin-github-webhook-pusher-v${{ steps.version.outputs.version }}.tar.gz .
-          cd ..
-          zip -r koishi-plugin-github-webhook-pusher-v${{ steps.version.outputs.version }}.zip release-package/
-
-      - name: 🚀 Create GitHub Release
         env:
-          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          TAG_NAME="${{ steps.version.outputs.tag_name }}"
-
-          PRERELEASE_FLAG=""
-          if [[ "$VERSION" == *"alpha"* ]] || [[ "$VERSION" == *"beta"* ]] || [[ "$VERSION" == *"rc"* ]]; then
-            PRERELEASE_FLAG="--prerelease"
+          version=$(node -p 'require("./package.json").version')
+          tag="v$version"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid package.json version"
+            exit 1
           fi
+          if [[ -n "$REQUESTED_VERSION" && "$REQUESTED_VERSION" != "$version" ]] || \
+             [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]] || \
+             [[ "$GITHUB_EVENT_NAME" == create && "$GITHUB_REF_NAME" != "release/$tag" ]]; then
+            echo "::error::Release version must match package.json"
+            exit 1
+          fi
+          source_sha=$(git rev-parse HEAD)
+          if tag_sha=$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null) && [[ "$tag_sha" != "$source_sha" ]]; then
+            echo "::error::Release tag already points to another commit"
+            exit 1
+          fi
+          dist_tag=latest
+          if [[ "$version" == *-* ]]; then dist_tag=next; fi
+          printf 'version=%s\ntag=%s\ndist_tag=%s\n' "$version" "$tag" "$dist_tag" >> "$GITHUB_OUTPUT"
 
-          gh release create "$TAG_NAME" \
-            koishi-plugin-github-webhook-pusher-v${VERSION}.tar.gz \
-            koishi-plugin-github-webhook-pusher-v${VERSION}.zip \
-            --title "🎉 v${VERSION}" \
-            --notes-file CHANGELOG.md \
-            $PRERELEASE_FLAG
+      - run: npm ci
+      - run: npm test
+      - run: npm run build:ci
 
-  # ============================================
-  # 发布到 npm
-  # ============================================
+      - name: Package the tested build
+        run: |
+          mkdir release-output
+          npm pack --ignore-scripts --pack-destination release-output
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-tarball
+          path: release-output/*.tgz
+          if-no-files-found: error
+
   publish-npm:
-    name: 📤 Publish to npm
-    needs: release
+    name: Publish to npm
+    needs: build
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
     steps:
-      - name: 📥 Checkout
-        uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || needs.release.outputs.tag_name }}
+          name: npm-tarball
 
-      - name: 📥 Pull latest changes
-        if: github.event_name == 'workflow_dispatch'
-        run: git pull origin HEAD || true
-
-      - name: 📥 Download build artifacts
-        uses: actions/download-artifact@v7
-        with:
-          name: lib-output
-          path: lib/
-
-      - name: 📦 Setup Node.js
-        uses: actions/setup-node@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org/
 
-      - name: 📥 Install dependencies
-        run: npm ci --ignore-scripts
+      - name: Publish the tested tarball
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          DIST_TAG: ${{ needs.build.outputs.dist_tag }}
+        run: npm publish "./$PACKAGE_NAME-$VERSION.tgz" --tag "$DIST_TAG" --ignore-scripts
 
-      - name: 📤 Publish to npm
+  release:
+    name: Create GitHub Release
+    needs: [build, publish-npm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: npm-tarball
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
+          DIST_TAG: ${{ needs.build.outputs.dist_tag }}
         run: |
-          VERSION="${{ needs.release.outputs.version }}"
-          if [[ "$VERSION" == *"alpha"* ]] || [[ "$VERSION" == *"beta"* ]] || [[ "$VERSION" == *"rc"* ]]; then
-            npm publish --tag next
-          else
-            npm publish
+          source_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.sha')
+          if ! tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq '.sha' 2>/dev/null); then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$source_sha"
+            tag_sha=$source_sha
           fi
-
-      - name: ✅ Publish success
-        run: |
-          echo "🎉 Published koishi-plugin-github-webhook-pusher@${{ needs.release.outputs.version }}"
-          echo "📦 https://www.npmjs.com/package/koishi-plugin-github-webhook-pusher"
+          if [[ "$tag_sha" != "$source_sha" ]]; then
+            echo "::error::Release tag points to another commit"
+            exit 1
+          fi
+          asset="$PACKAGE_NAME-v$VERSION"
+          cp "$PACKAGE_NAME-$VERSION.tgz" "$asset.tar.gz"
+          tar -xzf "$asset.tar.gz"
+          mv package release-package
+          zip -qr "$asset.zip" release-package
+          flags=()
+          if [[ "$DIST_TAG" == next ]]; then flags+=(--prerelease); fi
+          gh release create "$TAG" "$asset.tar.gz" "$asset.zip" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes "${flags[@]}"
