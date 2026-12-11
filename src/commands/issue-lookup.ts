@@ -165,8 +165,7 @@ export async function screenshotIssue(
       await Promise.race([imagesReady, timeoutReached])
     }, RESOURCE_READY_TIMEOUT).catch(() => {})
 
-    const isPull = view === 'pull' || /\/pull\/\d+\/?(?:[?#]|$)/.test(response.url?.() ?? '')
-    if (isPull) {
+    const preparePullStats = async () => {
       const remaining = () => Math.max(1, Math.ceil(timeout - (performance.now() - started)))
       const ready = await page.waitForFunction(pullStatsVisible, {
         timeout: Math.min(PR_STATS_READY_TIMEOUT, remaining()),
@@ -177,14 +176,13 @@ export async function screenshotIssue(
       }).catch(() => false)
 
       if (!ready) {
-        const stats = await getPullStats(ctx, repo, number, Math.min(PR_STATS_API_TIMEOUT, remaining())).catch(() => undefined)
-        if (!(await page.evaluate(pullStatsVisible, PR_STATS_SELECTOR))) {
-          if (!stats) throw new Error('PR 增删行数还未加载，请稍后重试。')
-          const inserted = await page.evaluate(({additions, deletions}: PullStats) => {
+        const stats = await getPullStats(ctx, repo, number, Math.min(PR_STATS_API_TIMEOUT, remaining()))
+        if (stats && !(await page.evaluate(pullStatsVisible, PR_STATS_SELECTOR))) {
+          await page.evaluate(({additions, deletions}: PullStats) => {
             const tabs = document.querySelector('#prs-files-anchor-tab, .tabnav a[href$="/files"]')?.closest('nav, .tabnav')
             const anchor = tabs
               ?? document.querySelector('main h1, .gh-header-title, [data-testid="issue-title"]')
-            if (!anchor) return false
+            if (!anchor) return
             const summary = document.createElement('div')
             summary.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 0;font-size:14px;font-weight:600'
             summary.setAttribute('aria-label', `Lines changed: ${additions} additions & ${deletions} deletions`)
@@ -201,11 +199,15 @@ export async function screenshotIssue(
             } else {
               anchor.insertAdjacentElement('afterend', summary)
             }
-            return true
           }, stats)
-          if (!inserted) throw new Error('PR 页面还未准备好，无法显示增删行数。')
         }
       }
+    }
+    const isPull = view === 'pull' || /\/pull\/\d+\/?(?:[?#]|$)/.test(response.url?.() ?? '')
+    if (isPull) {
+      await preparePullStats().catch(error => {
+        if (config.debug) logger.debug(`截图 ${repo}#${number} 未能补充 PR 增删行数: ${error}`)
+      })
     }
     await prepareImages
 

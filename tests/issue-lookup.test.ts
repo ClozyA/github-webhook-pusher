@@ -238,22 +238,56 @@ describe('registerIssueLookupCommands', () => {
     expect(evaluate.mock.invocationCallOrder[2]).toBeLessThan(page.screenshot.mock.invocationCallOrder[0])
   })
 
-  it('does not send a PR screenshot with a loading placeholder if both sources fail', async () => {
+  it('sends a screenshot for a bound PR number when both statistics sources fail', async () => {
+    vi.mocked(h).mockReturnValue('image-element' as any)
+    const repo = 'AUTO-MAS-Project/AUTO-MAS'
+    const page = {
+      setViewport: async () => {},
+      goto: vi.fn(async () => ({status: () => 200, url: () => `https://github.com/${repo}/pull/2259`})),
+      waitForSelector: async () => {},
+      waitForFunction: async () => { throw new Error('statistics timed out') },
+      evaluate: async () => {},
+      screenshot: vi.fn(async () => Buffer.from('png')),
+      close: vi.fn(),
+    }
+    const get = vi.fn(async () => { throw new Error('unavailable') })
+    const ctx = {
+      ...createCtx(page),
+      database: {get: vi.fn(async () => [{repo}])},
+      http: {get},
+    }
+    registerIssueLookupCommands(ctx as any, config)
+    const handler = ctx.middleware.mock.calls[0][0]
+    const session = {content: '#2259', platform: 'qq', channelId: '123', send: vi.fn()}
+
+    await handler(session, vi.fn())
+
+    expect(page.goto).toHaveBeenCalledWith(`https://github.com/${repo}/issues/2259`, expect.anything())
+    expect(get).toHaveBeenCalledWith(`https://api.github.com/repos/${repo}/pulls/2259`, expect.anything())
+    expect(page.screenshot).toHaveBeenCalledOnce()
+    expect(page.close).toHaveBeenCalledOnce()
+    expect(session.send.mock.calls).toEqual([['image-element']])
+  })
+
+  it('still captures the page when inserting the API statistics fails', async () => {
+    const evaluate = vi.fn(async (): Promise<boolean | undefined> => undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('DOM changed'))
     const page = {
       setViewport: async () => {},
       goto: async () => ({status: () => 200}),
       waitForSelector: async () => {},
       waitForFunction: async () => { throw new Error('statistics timed out') },
-      evaluate: async () => false,
-      screenshot: vi.fn(),
+      evaluate,
+      screenshot: vi.fn(async () => Buffer.from('png')),
       close: vi.fn(),
     }
-    const ctx = {...createCtx(page), http: {get: async () => { throw new Error('unavailable') }}}
+    const ctx = {...createCtx(page), http: {get: async () => ({additions: 844, deletions: 63})}}
 
-    await expect(screenshotIssue(ctx as any, 'owner/repo', 64, config, 'pull'))
-      .rejects.toThrow('PR 增删行数还未加载')
-    expect(page.screenshot).not.toHaveBeenCalled()
-    expect(page.close).toHaveBeenCalledOnce()
+    await expect(screenshotIssue(ctx as any, 'AUTO-MAS-Project/AUTO-MAS', 2259, config, 'pull'))
+      .resolves.toEqual(Buffer.from('png'))
+    expect(page.screenshot).toHaveBeenCalledOnce()
   })
 
   it('retrieves the raw PR diff through the proxy and renders it before taking a screenshot', async () => {
