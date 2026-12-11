@@ -157,7 +157,8 @@ https://your-koishi-server.com/github/webhook
 | `#<编号>` | 截图查看对应 Issue/PR | `#166` |
 
 > 截图功能需要启用 `issueScreenshot.enabled` 并安装 [koishi-plugin-puppeteer](https://www.npmjs.com/package/koishi-plugin-puppeteer)。
-> 直接发 Issue 或 PR 链接也可触发截图。发 `/pull/编号/files` 会把原始 diff 渲染成图片，超出图片范围的内容会标记为已截断。
+> 直接发 Issue 或 PR 链接也可触发截图。普通 PR 链接的截图会等顶部增删行数显示，GitHub 页面迟迟未加载时会尝试从 API 补上统计。
+> 发 `/pull/编号/files` 会把原始 diff 渲染成图片，超出图片范围的内容会标记为已截断。
 > 服务器在国内时建议配置 `githubProxy` 代理地址。
 
 ### 工具命令

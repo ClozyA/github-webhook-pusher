@@ -1,4 +1,4 @@
-import {Context, h, Logger} from 'koishi'
+import {Context, h, Logger, type Session} from 'koishi'
 import {Config} from '../config'
 import {isValidRepoFormat} from '../repository'
 import {getIssueBinding, removeIssueBinding, setIssueBinding} from '../repository'
@@ -7,15 +7,18 @@ const ISSUE_NUMBER_RE = /^#(\d+)$/
 const GITHUB_ISSUE_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull)\/(\d+)(\/files)?(?=$|[/?#\s<)\]}>.,，。:：;；!！?？])/i
 const ISSUE_TITLE_SELECTOR = 'main h1, .js-issue-title, .gh-header-title, [data-testid="issue-title"]'
 const CONTENT_READY_TIMEOUT = 5000
-const RESOURCE_READY_TIMEOUT = 2000
+const RESOURCE_READY_TIMEOUT = 500
+const PR_STATS_READY_TIMEOUT = 2000
+const PR_STATS_API_TIMEOUT = 1500
+const PR_STATS_SELECTOR = '#diffstat, .diffstat, [class*="diffStat__"], [aria-label^="Lines changed:" i]'
 const MAX_DIFF_LINES = 180
 const logger = new Logger('github-issue-lookup')
 
-type IssueView = 'discussion' | 'files'
+type IssueView = 'discussion' | 'pull' | 'files'
 
 function buildIssueUrl(repo: string, number: number, proxyUrl: string, view: IssueView = 'discussion'): string {
   const base = proxyUrl ? proxyUrl.replace(/\/$/, '') : 'https://github.com'
-  const path = view === 'files' ? `pull/${number}/files` : `issues/${number}`
+  const path = view === 'discussion' ? `issues/${number}` : `pull/${number}${view === 'files' ? '/files' : ''}`
   return `${base}/${repo}/${path}`
 }
 
@@ -31,8 +34,40 @@ function parseGitHubIssueUrl(content: string): IssueReference | null {
   return {
     repo: m[1],
     number: parseInt(m[3], 10),
-    view: m[2].toLowerCase() === 'pull' && m[4] ? 'files' : 'discussion',
+    view: m[2].toLowerCase() === 'pull' ? (m[4] ? 'files' : 'pull') : 'discussion',
   }
+}
+
+function pullStatsVisible(selector: string): boolean {
+  return Array.from(document.querySelectorAll<HTMLElement>(selector)).some(element => {
+    if (element.closest('article, .timeline-comment, .markdown-body, [id^="issuecomment-"], [id^="pullrequestreview-"], [id^="diff-"]')) return false
+    const box = element.getBoundingClientRect()
+    if (box.width <= 1 || box.height <= 1 || getComputedStyle(element).visibility !== 'visible') return false
+    const text = element.innerText
+    return /\+\s*\d/.test(text) && /[-−]\s*\d/.test(text)
+  })
+}
+
+interface PullStats {
+  additions: number
+  deletions: number
+}
+
+async function getPullStats(ctx: Context, repo: string, number: number, timeout: number): Promise<PullStats | undefined> {
+  const url = `https://api.github.com/repos/${repo}/pulls/${number}`
+  const options = {
+    headers: {accept: 'application/vnd.github+json'},
+    signal: AbortSignal.timeout(timeout),
+  }
+  const stats: Partial<PullStats> | undefined = ctx.http
+    ? await ctx.http.get(url, options)
+    : await fetch(url, options).then(response => response.ok ? response.json() : undefined)
+  if (stats?.additions === undefined || stats.deletions === undefined) return undefined
+  const {additions, deletions} = stats
+  if (Number.isSafeInteger(additions) && additions >= 0 && Number.isSafeInteger(deletions) && deletions >= 0) {
+    return {additions, deletions}
+  }
+  return undefined
 }
 
 function renderDiff(repo: string, number: number, diff: string, viewportWidth: number): string {
@@ -82,6 +117,7 @@ export async function screenshotIssue(
   const timeout = config.issueScreenshot.timeout || 15000
 
   const page = await puppet.page()
+  const started = performance.now()
   try {
     await page.setViewport({width, height: 900})
     const response = await page.goto(sourceUrl, {waitUntil: 'domcontentloaded', timeout})
@@ -103,7 +139,7 @@ export async function screenshotIssue(
       }
       await page.goto('about:blank', {waitUntil: 'domcontentloaded', timeout})
       await page.setContent(renderDiff(repo, number, diff, width), {waitUntil: 'load', timeout})
-      return await page.screenshot({type: 'png', fullPage: true}) as Buffer
+      return Buffer.from(await page.screenshot({type: 'png', fullPage: true}))
     }
 
     await page.waitForSelector(ISSUE_TITLE_SELECTOR, {
@@ -112,20 +148,66 @@ export async function screenshotIssue(
       throw new Error('Issue 内容加载超时，请检查网络或 GitHub 代理。')
     })
 
-    // 给字体和图片一个短暂的加载窗口；慢资源不再无限阻塞截图。
-    await page.evaluate(async (resourceReadyTimeout: number) => {
-      const imgs = Array.from(document.querySelectorAll('img'))
+    const prepareImages = page.evaluate(async (resourceReadyTimeout: number) => {
+      const imgs = Array.from(document.querySelectorAll<HTMLImageElement>(
+        '.markdown-body img, [data-testid="issue-body"] img, [data-testid="comment-body"] img'
+      )).filter(img => !img.complete && img.getClientRects().length > 0)
+      if (!imgs.length) return
       const imagesReady = Promise.all(imgs.map(img => {
-        if (img.complete) return Promise.resolve()
         return new Promise<void>(resolve => {
           img.addEventListener('load', () => resolve(), {once: true})
           img.addEventListener('error', () => resolve(), {once: true})
+          img.loading = 'eager'
+          if (img.complete) resolve()
         })
       }))
-      const fontsReady = document.fonts?.ready.then(() => undefined) ?? Promise.resolve()
       const timeoutReached = new Promise<void>(resolve => setTimeout(resolve, resourceReadyTimeout))
-      await Promise.race([Promise.all([imagesReady, fontsReady]), timeoutReached])
+      await Promise.race([imagesReady, timeoutReached])
     }, RESOURCE_READY_TIMEOUT).catch(() => {})
+
+    const isPull = view === 'pull' || /\/pull\/\d+\/?(?:[?#]|$)/.test(response.url?.() ?? '')
+    if (isPull) {
+      const remaining = () => Math.max(1, Math.ceil(timeout - (performance.now() - started)))
+      const ready = await page.waitForFunction(pullStatsVisible, {
+        timeout: Math.min(PR_STATS_READY_TIMEOUT, remaining()),
+        polling: 50,
+      }, PR_STATS_SELECTOR).then(async (handle: {dispose(): Promise<void>}) => {
+        await handle.dispose()
+        return true
+      }).catch(() => false)
+
+      if (!ready) {
+        const stats = await getPullStats(ctx, repo, number, Math.min(PR_STATS_API_TIMEOUT, remaining())).catch(() => undefined)
+        if (!(await page.evaluate(pullStatsVisible, PR_STATS_SELECTOR))) {
+          if (!stats) throw new Error('PR 增删行数还未加载，请稍后重试。')
+          const inserted = await page.evaluate(({additions, deletions}: PullStats) => {
+            const tabs = document.querySelector('#prs-files-anchor-tab, .tabnav a[href$="/files"]')?.closest('nav, .tabnav')
+            const anchor = tabs
+              ?? document.querySelector('main h1, .gh-header-title, [data-testid="issue-title"]')
+            if (!anchor) return false
+            const summary = document.createElement('div')
+            summary.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 0;font-size:14px;font-weight:600'
+            summary.setAttribute('aria-label', `Lines changed: ${additions} additions & ${deletions} deletions`)
+            const added = document.createElement('span')
+            added.style.color = 'var(--fgColor-success, #1a7f37)'
+            added.textContent = `+${additions}`
+            const removed = document.createElement('span')
+            removed.style.color = 'var(--fgColor-danger, #cf222e)'
+            removed.textContent = `−${deletions}`
+            summary.append(added, removed)
+            const placeholder = tabs?.parentElement?.querySelector('[class*="diffStat"][class*="skeleton" i], [class*="diffStat"] [class*="skeleton" i]')
+            if (placeholder) {
+              placeholder.replaceWith(summary)
+            } else {
+              anchor.insertAdjacentElement('afterend', summary)
+            }
+            return true
+          }, stats)
+          if (!inserted) throw new Error('PR 页面还未准备好，无法显示增删行数。')
+        }
+      }
+    }
+    await prepareImages
 
     // 隐藏与 issue/PR 内容无关的页面元素
     await page.evaluate(() => {
@@ -147,9 +229,25 @@ export async function screenshotIssue(
     }).catch(() => {})
 
     // 全页截图
-    return await page.screenshot({type: 'png', fullPage: true}) as Buffer
+    const captureStarted = performance.now()
+    const image = Buffer.from(await page.screenshot({type: 'png', fullPage: true}))
+    if (config.debug) {
+      logger.debug(`截图 ${repo}#${number} 准备 ${Math.round(captureStarted - started)}ms，生成 PNG ${Math.round(performance.now() - captureStarted)}ms`)
+    }
+    return image
   } finally {
     await page.close()
+  }
+}
+
+async function screenshotWithProgress(session: Session, ctx: Context, repo: string, number: number, config: Config, view?: IssueView) {
+  let progress: Promise<unknown> | undefined
+  const timer = setTimeout(() => { progress = session.send('正在截图...').catch(() => {}) }, 650)
+  try {
+    return await screenshotIssue(ctx, repo, number, config, view)
+  } finally {
+    clearTimeout(timer)
+    await progress
   }
 }
 
@@ -200,9 +298,8 @@ export function registerIssueLookupCommands(ctx: Context, config: Config) {
     if (reference) {
       if (!config.issueScreenshot.enabled || !(ctx as any).puppeteer) return next()
 
-      await session.send('正在截图...')
       try {
-        const buf = await screenshotIssue(ctx, reference.repo, reference.number, config, reference.view)
+        const buf = await screenshotWithProgress(session, ctx, reference.repo, reference.number, config, reference.view)
         if (!buf) {
           logger.warn(`puppeteer 服务不可用，跳过 GitHub 链接截图`)
           return
@@ -212,7 +309,7 @@ export function registerIssueLookupCommands(ctx: Context, config: Config) {
       } catch (err: any) {
         const msg = err instanceof Error ? err.message : String(err)
         logger.error(`截图 ${reference.repo}#${reference.number} 失败: ${msg}`)
-        const subject = reference.view === 'files' ? 'PR' : 'Issue'
+        const subject = reference.view === 'discussion' ? 'Issue' : 'PR'
         await session.send(`❌ 获取 ${subject} #${reference.number} 失败: ${msg}`)
       }
       return
@@ -235,9 +332,8 @@ export function registerIssueLookupCommands(ctx: Context, config: Config) {
       return
     }
 
-    await session.send('正在截图...')
     try {
-      const buf = await screenshotIssue(ctx, binding.repo, issueNumber, config)
+      const buf = await screenshotWithProgress(session, ctx, binding.repo, issueNumber, config)
       if (!buf) {
         logger.warn(`puppeteer 服务不可用，降级发链接`)
         await session.send(`截图失败，puppeteer 服务不可用。`)

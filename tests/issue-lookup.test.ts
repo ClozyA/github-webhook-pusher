@@ -126,8 +126,7 @@ describe('registerIssueLookupCommands', () => {
       'main h1, .js-issue-title, .gh-header-title, [data-testid="issue-title"]',
       {timeout: 5000}
     )
-    expect(page.evaluate.mock.calls[0][1]).toBe(2000)
-    expect(session.send).toHaveBeenCalledWith('正在截图...')
+    expect(page.evaluate.mock.calls[0][1]).toBe(500)
     expect(session.send).toHaveBeenCalledWith('image-element')
   })
 
@@ -155,35 +154,106 @@ describe('registerIssueLookupCommands', () => {
     expect(session.send).not.toHaveBeenCalled()
   })
 
-  it('screenshots GitHub pull request URLs through the issue page route', async () => {
+  it('opens a normal PR directly and waits for the visible additions and deletions', async () => {
     vi.mocked(h).mockReturnValue('image-element' as any)
+    let statsReady!: () => void
+    const ready = new Promise<{dispose(): Promise<void>}>(resolve => {
+      statsReady = () => resolve({dispose: vi.fn().mockResolvedValue(undefined)})
+    })
+    const waitForFunction = vi.fn((_condition: (selector: string) => boolean, _options: unknown, _selector: string) => ready)
     const page = {
       setViewport: vi.fn(),
       goto: vi.fn().mockResolvedValue({
         status: () => 200,
       }),
       waitForSelector: vi.fn().mockResolvedValue(undefined),
+      waitForFunction,
       evaluate: vi.fn().mockResolvedValue(undefined),
-      screenshot: vi.fn().mockResolvedValue(Buffer.from('png')),
+      screenshot: vi.fn().mockResolvedValue(new Uint8Array([112, 110, 103])),
       close: vi.fn(),
     }
-    const ctx = createCtx(page)
+    const get = vi.fn()
+    const ctx = {...createCtx(page), http: {get}}
     registerIssueLookupCommands(ctx as any, config)
     const handler = ctx.middleware.mock.calls[0][0]
     const session = {
-      content: 'https://github.com/AUTO-MAS-Project/AUTO-MAS/pull/212',
+      content: 'https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/pull/64',
       platform: 'qq',
       channelId: '123',
       send: vi.fn(),
     }
 
-    await handler(session, vi.fn())
+    const pending = handler(session, vi.fn())
+    await vi.waitFor(() => expect(waitForFunction).toHaveBeenCalledOnce())
 
-    expect(page.goto).toHaveBeenCalledWith('https://github.com/AUTO-MAS-Project/AUTO-MAS/issues/212', {
+    expect(page.goto).toHaveBeenCalledWith('https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/pull/64', {
       waitUntil: 'domcontentloaded',
       timeout: 15000,
     })
+    const [condition, , selector] = waitForFunction.mock.calls[0]
+    const stats = {
+      closest: () => null,
+      getBoundingClientRect: () => ({width: 100, height: 18}),
+      innerText: '',
+    }
+    vi.stubGlobal('document', {querySelectorAll: () => [stats]})
+    vi.stubGlobal('getComputedStyle', () => ({visibility: 'visible'}))
+    try {
+      expect(selector).toContain('diffStat__')
+      expect(condition(selector)).toBe(false)
+      expect(page.screenshot).not.toHaveBeenCalled()
+      stats.innerText = '+433 -12'
+      expect(condition(selector)).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+      statsReady()
+      await pending
+    }
+    expect(get).not.toHaveBeenCalled()
+    expect(h).toHaveBeenCalledWith('image', {url: 'data:image/png;base64,cG5n'})
     expect(session.send).toHaveBeenCalledWith('image-element')
+  })
+
+  it('uses verified PR counts when GitHub still shows the placeholder', async () => {
+    const evaluate = vi.fn().mockResolvedValue(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+    const page = {
+      setViewport: vi.fn(),
+      goto: vi.fn().mockResolvedValue({status: () => 200}),
+      waitForSelector: vi.fn().mockResolvedValue(undefined),
+      waitForFunction: vi.fn().mockRejectedValue(new Error('statistics timed out')),
+      evaluate,
+      screenshot: vi.fn().mockResolvedValue(Buffer.from('png')),
+      close: vi.fn(),
+    }
+    const get = vi.fn().mockResolvedValue({additions: 433, deletions: 12})
+    const ctx = {...createCtx(page), http: {get}}
+
+    await screenshotIssue(ctx as any, 'AUTO-MAS-Project/AUTO-MAS-Runtime', 64, config, 'pull')
+
+    expect(get).toHaveBeenCalledWith('https://api.github.com/repos/AUTO-MAS-Project/AUTO-MAS-Runtime/pulls/64', expect.anything())
+    expect(evaluate.mock.calls[2][1]).toEqual({additions: 433, deletions: 12})
+    expect(evaluate.mock.invocationCallOrder[2]).toBeLessThan(page.screenshot.mock.invocationCallOrder[0])
+  })
+
+  it('does not send a PR screenshot with a loading placeholder if both sources fail', async () => {
+    const page = {
+      setViewport: async () => {},
+      goto: async () => ({status: () => 200}),
+      waitForSelector: async () => {},
+      waitForFunction: async () => { throw new Error('statistics timed out') },
+      evaluate: async () => false,
+      screenshot: vi.fn(),
+      close: vi.fn(),
+    }
+    const ctx = {...createCtx(page), http: {get: async () => { throw new Error('unavailable') }}}
+
+    await expect(screenshotIssue(ctx as any, 'owner/repo', 64, config, 'pull'))
+      .rejects.toThrow('PR 增删行数还未加载')
+    expect(page.screenshot).not.toHaveBeenCalled()
+    expect(page.close).toHaveBeenCalledOnce()
   })
 
   it('retrieves the raw PR diff through the proxy and renders it before taking a screenshot', async () => {

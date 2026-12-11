@@ -17,7 +17,7 @@ export const name = 'github-webhook-pusher'
 /** 声明服务依赖 - 需要 server 服务提供 router 和 database 服务 */
 export const inject = {
   required: ['server', 'database'],
-  optional: ['puppeteer'],
+  optional: ['puppeteer', 'http'],
 }
 
 /** 导出配置 Schema */
