@@ -23,7 +23,7 @@ env:
 jobs:
   build:
     name: Build & Test
-    if: github.event_name != 'create' || (github.event.ref_type == 'branch' && startsWith(github.event.ref, 'release/v'))
+    if: github.event_name != 'create' || (github.event.ref_type == 'branch' && (startsWith(github.event.ref, 'release/v') || startsWith(github.event.ref, 'release/retry/v')))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -55,7 +55,7 @@ jobs:
           fi
           if [[ -n "$REQUESTED_VERSION" && "$REQUESTED_VERSION" != "$version" ]] || \
              [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]] || \
-             [[ "$GITHUB_EVENT_NAME" == create && "$GITHUB_REF_NAME" != "release/$tag" ]]; then
+             [[ "$GITHUB_EVENT_NAME" == create && "$GITHUB_REF_NAME" != "release/$tag" && "$GITHUB_REF_NAME" != "release/retry/$tag" ]]; then
             echo "::error::Release version must match package.json"
             exit 1
           fi
@@ -103,11 +103,11 @@ jobs:
         env:
           VERSION: ${{ needs.build.outputs.version }}
           DIST_TAG: ${{ needs.build.outputs.dist_tag }}
-        run: npm publish "./$PACKAGE_NAME-$VERSION.tgz" --tag "$DIST_TAG" --ignore-scripts
+        run: npm exec --yes --package=npm@12.2.3 -- npm publish "./$PACKAGE_NAME-$VERSION.tgz" --tag "$DIST_TAG" --ignore-scripts
 
   release:
     name: Create GitHub Release
-    needs: [build, publish-npm]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
