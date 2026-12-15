@@ -2,7 +2,7 @@ import {Context, Element, Logger} from 'koishi'
 import type {Delivery, DeliveryTarget} from './database'
 import {claimDeliveries, finishDelivery} from './repository/delivery'
 import {PushTarget, queryTargets} from './repository/subscription'
-import {buildBatchFallbackMessage, buildForwardMessage, buildMessage} from './message'
+import {buildBatchFallbackMessages, buildForwardMessage, buildMessage} from './message'
 import type {ParsedEvent} from './types'
 
 const logger = new Logger('github-webhook-pusher')
@@ -88,6 +88,12 @@ function buildBatches(deliveries: Delivery[], now: number): Batch[] {
   return batches.filter(batch => batch.readyAt <= now)
 }
 
+function markSent(items: BatchItem[]): void {
+  for (const {delivery, target} of items) {
+    delivery.targets = delivery.targets.filter(pending => pending !== target)
+  }
+}
+
 async function sendBatch(ctx: Context, batch: Batch): Promise<void> {
   const {target} = batch.items[0]
   const events = batch.items.map(item => item.event)
@@ -99,7 +105,10 @@ async function sendBatch(ctx: Context, batch: Batch): Promise<void> {
     await sendMessage(ctx, target, buildForwardMessage(events))
   } catch (error) {
     logger.warn(`合并转发失败，改用普通消息: ${error}`)
-    await sendMessage(ctx, target, events.length === 1 ? buildMessage(events[0]) : buildBatchFallbackMessage(events))
+    for (const {message, count} of buildBatchFallbackMessages(events)) {
+      await sendMessage(ctx, target, message)
+      markSent(batch.items.splice(0, count))
+    }
   }
 }
 
@@ -111,9 +120,7 @@ export async function drainDeliveries(ctx: Context, concurrency: number, now = n
     for (let batch = batches.shift(); batch; batch = batches.shift()) {
       try {
         await sendBatch(ctx, batch)
-        for (const {delivery, target} of batch.items) {
-          delivery.targets = delivery.targets.filter(pending => pending !== target)
-        }
+        markSent(batch.items)
       } catch (error) {
         logger.warn(`推送失败，将重试: ${error}`)
         for (const {target} of batch.items) {

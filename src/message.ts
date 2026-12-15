@@ -56,15 +56,42 @@ export function buildForwardMessage(events: ParsedEvent[]): Element[] {
   return [h('message', {forward: true}, messages)]
 }
 
-/**
- * 合并转发发送失败时，将同一批事件合并成一条普通文本消息。
- */
-export function buildBatchFallbackMessage(events: ParsedEvent[]): Element[] {
-  const content = events
-    .map(event => buildMessage(event)[0].attrs.content as string)
-    .join('\n\n──────────\n\n')
+/** 合并转发失败时只发送简短摘要和首条事件的链接。 */
+export function buildBatchFallbackMessages(events: ParsedEvent[]): {message: Element[], count: number}[] {
+  const first = events[0]
+  if (!first) return []
 
-  return [h('text', {content})]
+  const lines = events.map(event => {
+    const number = event.number === undefined ? '' : '#' + event.number
+    const detail = event.title || event.tagName || event.ref
+    const summary = [
+      getEventEmoji(event.type) + ' [' + event.repo + '] ' + event.displayType,
+      event.actor, getActionText(event.action), number, detail,
+    ].filter(Boolean).join(' ').replace(/https?:\/\/\S+/gi, '').replace(/\s+/g, ' ').trim()
+    const characters = Array.from(summary)
+    return characters.length > 80 ? characters.slice(0, 79).join('') + '…' : summary
+  })
+
+  const repoUrl = 'https://github.com/' + first.repo
+  const link = [first.url, repoUrl].find(url => {
+    return typeof url === 'string' && url.length <= 240 && /^https?:\/\/\S+$/.test(url)
+  }) || 'https://github.com/'
+  const footer = events.length > 1 ? '查看 GitHub：' + link : link
+  const maxLength = 500
+  const messages: {message: Element[], count: number}[] = []
+  let chunk: string[] = []
+  let length = footer.length
+  for (const line of lines) {
+    if (length + line.length + 1 > maxLength) {
+      messages.push({message: [h('text', {content: chunk.join('\n')})], count: chunk.length})
+      chunk = []
+      length = footer.length
+    }
+    chunk.push(line)
+    length += line.length + 1
+  }
+  messages.push({message: [h('text', {content: [...chunk, footer].join('\n')})], count: chunk.length})
+  return messages
 }
 
 /**

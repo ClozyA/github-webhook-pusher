@@ -1,5 +1,5 @@
 import {describe, expect, it, vi} from 'vitest'
-import {buildBatchFallbackMessage, buildForwardMessage, buildMessage} from '../src/message'
+import {buildBatchFallbackMessages, buildForwardMessage, buildMessage} from '../src/message'
 import {ParsedEvent} from '../src/types'
 
 vi.mock('koishi', () => ({
@@ -137,15 +137,55 @@ describe('forward messages', () => {
     ].join('\n'))
   })
 
-  it('joins batched events into one readable fallback text', () => {
-    const [fallback] = buildBatchFallbackMessage([
-      {...baseStarEvent, action: 'created'},
-      {...baseStarEvent, action: 'deleted', starCount: 1233},
+  it('shows every event and a single link', () => {
+    const [{message: [fallback]}] = buildBatchFallbackMessages([
+      {...baseStarEvent, actor: 'alice', action: 'created'},
+      {...baseStarEvent, actor: 'bob', action: 'deleted', title: 'See https://example.com/details', url: 'https://github.com/other/repo'},
+      {...baseStarEvent, actor: 'charlie', action: 'created'},
     ])
 
     expect(fallback.type).toBe('text')
-    expect(fallback.attrs.content).toContain('──────────')
-    expect(fallback.attrs.content).toContain('ClozyA starred')
-    expect(fallback.attrs.content).toContain('ClozyA unstarred')
+    expect(fallback.attrs.content).toContain('alice')
+    expect(fallback.attrs.content).toContain('bob')
+    expect(fallback.attrs.content).toContain('charlie')
+    expect(fallback.attrs.content.match(/https:\/\//g)).toHaveLength(1)
+    expect(fallback.attrs.content.endsWith(baseStarEvent.url)).toBe(true)
+  })
+
+  it('splits long batches and includes the link only in the last message', () => {
+    const events = Array.from({length: 12}, (_, index) => ({
+      ...baseStarEvent, actor: 'actor-' + index, title: '🧪'.repeat(100),
+    }))
+    const messages = buildBatchFallbackMessages(events)
+    const texts = messages.map(({message}) => message[0].attrs.content)
+    expect(messages.length).toBeGreaterThan(1)
+    expect(messages.reduce((total, {count}) => total + count, 0)).toBe(events.length)
+    expect(texts.every(text => text.length <= 500)).toBe(true)
+    expect(texts.slice(0, -1).every(text => !text.includes('https://'))).toBe(true)
+    expect(texts.at(-1).endsWith(baseStarEvent.url)).toBe(true)
+    for (const event of events) expect(texts.join('\n')).toContain(event.actor)
+  })
+
+  it('shortens a single long event and keeps its original link', () => {
+    const url = baseStarEvent.url + '/issues/42'
+    const [{message: [fallback]}] = buildBatchFallbackMessages([{
+      ...baseStarEvent, type: 'issues', displayType: 'Issue', action: 'opened', number: 42,
+      title: '🧪'.repeat(200), body: 'long body '.repeat(100), url,
+    }])
+
+    const [summary, link] = fallback.attrs.content.split('\n')
+    expect(summary).toContain('#42')
+    expect(Array.from(summary)).toHaveLength(80)
+    expect(summary.endsWith('…')).toBe(true)
+    expect(fallback.attrs.content).not.toContain('long body')
+    expect(link).toBe(url)
+  })
+
+  it('uses the repo link when the event link is too long', () => {
+    const [{message: [fallback]}] = buildBatchFallbackMessages([{
+      ...baseStarEvent, url: baseStarEvent.url + '/compare/' + 'a'.repeat(500),
+    }])
+
+    expect(fallback.attrs.content.split('\n')[1]).toBe(baseStarEvent.url)
   })
 })

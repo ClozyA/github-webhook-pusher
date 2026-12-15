@@ -107,7 +107,9 @@ describe('durable push queue', () => {
     await drainDeliveries(ctx as any, 1)
     expect(sendMessage).toHaveBeenCalledTimes(2)
     expect(sendMessage.mock.calls[0][1][0]).toMatchObject({type: 'message', attrs: {forward: true}})
-    expect(sendMessage.mock.calls[1][1][0]).toMatchObject({type: 'text'})
+    expect(sendMessage.mock.calls[1][1][0]).toMatchObject({
+      type: 'text', attrs: {content: expect.stringContaining('https://github.com/owner/repo')},
+    })
   })
 
   it('falls back to one combined text message when a batch cannot be forwarded', async () => {
@@ -123,6 +125,33 @@ describe('durable push queue', () => {
     expect(sendMessage.mock.calls[1][1][0]).toMatchObject({
       type: 'text', attrs: {content: expect.stringMatching(/alice[\s\S]+bob/)},
     })
+  })
+
+  it('retries only the unsent events when a later fallback message fails', async () => {
+    const sendMessage = vi.fn()
+      .mockRejectedValueOnce(new Error('no forward support'))
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('offline'))
+    const ctx = createContext(sendMessage)
+    const config = {...options, forwardGroupMessages: true}
+    const deliveries = await Promise.all(Array.from({length: 10}, (_, index) => (
+      createDelivery(String(index), 'actor-' + index + '-'.repeat(80), [group], config)
+    )))
+    vi.mocked(claimDeliveries).mockResolvedValue(deliveries)
+    await vi.advanceTimersByTimeAsync(3000)
+    await drainDeliveries(ctx as any, 1)
+
+    expect(sendMessage).toHaveBeenCalledTimes(3)
+    const sent = sendMessage.mock.calls[1][1][0].attrs.content as string
+    expect(sent).toContain('actor-0')
+    expect(sent).not.toContain('https://')
+    for (const [index, delivery] of deliveries.entries()) {
+      if (sent.includes('actor-' + index + '-')) {
+        expect(delivery.targets).toEqual([])
+      } else {
+        expect(delivery.targets).toEqual([expect.objectContaining({attempts: 1})])
+      }
+    }
   })
 
   it('persists only failed targets for retry and sends through the subscribed bot', async () => {
