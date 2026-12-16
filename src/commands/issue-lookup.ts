@@ -101,12 +101,46 @@ function renderDiff(repo: string, number: number, diff: string, viewportWidth: n
   ${rows ? `<pre>${rows}</pre>` : '<p>此 PR 没有可显示的差异。</p>'}</html>`
 }
 
+const RETRY_DELAYS = [1000, 3000]
+class RetryablePageError extends Error {}
+
+function isRetryable(error: unknown): error is Error {
+  return error instanceof Error && (
+    error instanceof RetryablePageError || error.name === 'TimeoutError' ||
+    /net::ERR_(?:NAME_NOT_RESOLVED|DNS_TIMED_OUT|CONNECTION_RESET|CONNECTION_TIMED_OUT|TIMED_OUT|CONNECTION_CLOSED|NETWORK_CHANGED)\b/.test(error.message)
+  )
+}
+
 export async function screenshotIssue(
   ctx: Context,
   repo: string,
   number: number,
   config: Config,
   view: IssueView = 'discussion'
+): Promise<Buffer | null> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await screenshotOnce(ctx, repo, number, config, view)
+    } catch (error) {
+      if (!isRetryable(error)) throw error
+      const delay = RETRY_DELAYS[attempt]
+      if (delay === undefined) {
+        const link = buildIssueUrl(repo, number, '', view)
+        const reason = error.message.replace(/ at https?:\/\/\S+$/, '')
+        throw new Error(`${reason}（已尝试 ${attempt + 1} 次）\n${link}`)
+      }
+      logger.warn(`截图 ${repo}#${number} 第 ${attempt + 1} 次失败，${delay}ms 后重试: ${error.message}`)
+      await new Promise(resolve => setTimeout(resolve, delay))
+    }
+  }
+}
+
+async function screenshotOnce(
+  ctx: Context,
+  repo: string,
+  number: number,
+  config: Config,
+  view: IssueView
 ): Promise<Buffer | null> {
   const puppet = (ctx as any).puppeteer
   if (!puppet) return null
@@ -128,9 +162,8 @@ export async function screenshotIssue(
     if (status === 404) {
       throw new Error('该 Issue 或 PR 不存在，或当前无法访问。')
     }
-    if (status >= 400) {
-      throw new Error(`页面加载失败: HTTP ${status}。此问题通常是暂时性的，请稍后重试。`)
-    }
+    if ([502, 503, 504].includes(status)) throw new RetryablePageError(`页面加载失败: HTTP ${status}`)
+    if (status >= 400) throw new Error(`页面加载失败: HTTP ${status}`)
 
     if (view === 'files') {
       const diff: string = await response.text()
@@ -144,8 +177,9 @@ export async function screenshotIssue(
 
     await page.waitForSelector(ISSUE_TITLE_SELECTOR, {
       timeout: Math.min(timeout, CONTENT_READY_TIMEOUT),
-    }).catch(() => {
-      throw new Error('Issue 内容加载超时，请检查网络或 GitHub 代理。')
+    }).catch((error: unknown) => {
+      if (!(error instanceof Error && error.name === 'TimeoutError')) throw error
+      throw new RetryablePageError('Issue 内容加载超时，请检查网络或 GitHub 代理。')
     })
 
     const prepareImages = page.evaluate(async (resourceReadyTimeout: number) => {

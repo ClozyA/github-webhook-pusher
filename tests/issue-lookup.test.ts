@@ -1,4 +1,4 @@
-import {describe, expect, it, vi} from 'vitest'
+import {afterEach, describe, expect, it, vi} from 'vitest'
 import {h} from 'koishi'
 import {registerIssueLookupCommands, screenshotIssue} from '../src/commands/issue-lookup'
 import type {Config} from '../src/config'
@@ -19,6 +19,8 @@ const config = {
     viewportWidth: 1280,
   },
 } as Config
+
+afterEach(() => { vi.useRealTimers() })
 
 describe('screenshotIssue', () => {
   it('reports a missing or inaccessible issue for HTTP 404', async () => {
@@ -41,13 +43,13 @@ describe('screenshotIssue', () => {
     expect(close).toHaveBeenCalledOnce()
   })
 
-  it('rejects non-success page responses before taking a screenshot', async () => {
+  it('does not retry HTTP 403', async () => {
     const screenshot = vi.fn()
     const close = vi.fn()
     const page = {
       setViewport: vi.fn(),
       goto: vi.fn().mockResolvedValue({
-        status: () => 504,
+        status: () => 403,
       }),
       waitForSelector: vi.fn(),
       evaluate: vi.fn(),
@@ -62,7 +64,7 @@ describe('screenshotIssue', () => {
 
     await expect(screenshotIssue(ctx as any, 'AUTO-MAS-Project/AUTO-MAS', 166, config))
       .rejects
-      .toThrow('HTTP 504')
+      .toThrow('HTTP 403')
     expect(screenshot).not.toHaveBeenCalled()
     expect(close).toHaveBeenCalledOnce()
   })
@@ -91,6 +93,51 @@ describe('registerIssueLookupCommands', () => {
     }
     return ctx
   }
+
+  it('reopens the page after DNS and content timeouts and sends one screenshot', async () => {
+    vi.useFakeTimers()
+    vi.mocked(h).mockReturnValue('image-element' as any)
+    const pages = Array.from({length: 3}, () => ({
+      setViewport: vi.fn(),
+      goto: vi.fn().mockResolvedValue({status: () => 200}),
+      waitForSelector: vi.fn().mockResolvedValue(undefined),
+      evaluate: vi.fn().mockResolvedValue(undefined),
+      screenshot: vi.fn().mockResolvedValue(Buffer.from('png')),
+      close: vi.fn(),
+    }))
+    pages[0].goto.mockRejectedValueOnce(new Error('net::ERR_NAME_NOT_RESOLVED at https://github.com/owner/repo/issues/2580'))
+    pages[1].waitForSelector.mockRejectedValueOnce(Object.assign(new Error(), {name: 'TimeoutError'}))
+    const ctx = createCtx(pages[2])
+    ctx.puppeteer!.page.mockResolvedValueOnce(pages[0]).mockResolvedValueOnce(pages[1])
+    registerIssueLookupCommands(ctx as any, config)
+    const session = {content: 'https://github.com/owner/repo/issues/2580', send: vi.fn().mockResolvedValue(undefined)}
+    const result = ctx.middleware.mock.calls[0][0](session, vi.fn())
+    await vi.advanceTimersByTimeAsync(999)
+    expect(pages[0].close).toHaveBeenCalledOnce()
+    expect(ctx.puppeteer!.page).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(pages[1].close).toHaveBeenCalledOnce()
+    expect(ctx.puppeteer!.page).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    await result
+    expect(pages[2].close).toHaveBeenCalledOnce()
+    expect(session.send.mock.calls).toEqual([['正在截图...'], ['image-element']])
+  })
+
+  it.each([502, 503, 504])('stops after three HTTP %i responses and links the original PR files', async status => {
+    vi.useFakeTimers()
+    const page = {setViewport: vi.fn(), goto: vi.fn().mockResolvedValue({status: () => status}), close: vi.fn()}
+    const ctx = createCtx(page)
+    registerIssueLookupCommands(ctx as any, {...config, githubProxy: 'https://proxy.example'})
+    const session = {content: 'https://github.com/owner/repo/pull/2580/files', send: vi.fn().mockResolvedValue(undefined)}
+    const result = ctx.middleware.mock.calls[0][0](session, vi.fn())
+    await vi.advanceTimersByTimeAsync(4000)
+    await result
+    expect(ctx.puppeteer!.page).toHaveBeenCalledTimes(3)
+    expect(page.close).toHaveBeenCalledTimes(3)
+    expect(session.send).toHaveBeenCalledTimes(2)
+    expect(session.send).toHaveBeenLastCalledWith(expect.stringContaining(`HTTP ${status}（已尝试 3 次）\n${session.content}`))
+  })
 
   it('screenshots the first GitHub issue URL without requiring an issue binding', async () => {
     vi.mocked(h).mockReturnValue('image-element' as any)
